@@ -1,10 +1,19 @@
 """站位布设领域服务：布设站位需校验航次计划状态、气象海况和人员可用性。
-支持事务回滚和重试恢复。"""
+
+开工仍按现有海况和布设人可用性判断；站位跳过时引用已办采样，
+并把交接依据（能否沿用该次采样凭据）写回站位记录。
+"""
 from __future__ import annotations
 
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.work_eligibility import (
+    WORKFLOW_LOCK,
+    build_handover_summary,
+    handle_station_skip,
+    station_start_work_eligibility,
+)
 from app.store import store
 
 
@@ -19,52 +28,58 @@ class StationDeployService(BaseModuleService):
     NEGATIVE_ACTIONS = ["跳过站位"]
 
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+        # 采样受理与站位跳过在同一把锁内线性化，保证交接时结果明确。
+        with WORKFLOW_LOCK:
+            entry = store.find(self.MODULE, entry_id)
+            if entry is None:
+                return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+
+            target = self.ACTION_RULES.get(action)
+            if target is None:
+                return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
+
+            # 幂等检查
+            idempotent_key = f"{self.MODULE}:{entry_id}:{action}"
+            if store.is_idempotent(idempotent_key):
+                return None, f"动作「{action}」已执行，请勿重复操作"
+
+            # 站位布设前置条件：检查航次计划是否已批准
+            if action == "确认站位":
+                cruise_rows = store.rows("cruise_plan")
+                if not any(r.get("status") == "已批准" for r in cruise_rows):
+                    return None, "航次计划尚未批准，无法布设站位"
+
+            # 站位作业前置条件：保持原有海况与人员规则
+            if action == "开始作业":
+                error = station_start_work_eligibility(entry)
+                if error:
+                    return None, error
+
+            # 保存操作前快照，支持回滚
+            tx_id = f"{self.MODULE}:{entry_id}:{action}:tx"
+            store.save_snapshot(tx_id, self.MODULE, entry_id)
+
+            entry["status"] = target
+            entry["pending"] = target in ("待布设", "已布设")
+            entry["abnormal"] = action in self.NEGATIVE_ACTIONS
+            entry["action_timestamp"] = str(Any)
+
+            store.mark_idempotent(idempotent_key)
+
+            # 正式跳过：引用已办采样，未受理的旧请求落一份明确结果
+            if action == "跳过站位":
+                handle_station_skip(entry)
+
+            return entry, f"{self.ENTITY}已{action}"
+
+    def get_handover(self, entry_id: int) -> dict[str, Any] | None:
+        """交接依据：该站位实际绑定的采样受理结果和待办。"""
         entry = store.find(self.MODULE, entry_id)
         if entry is None:
-            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
-
-        target = self.ACTION_RULES.get(action)
-        if target is None:
-            return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
-
-        # 幂等检查
-        idempotent_key = f"{self.MODULE}:{entry_id}:{action}"
-        if store.is_idempotent(idempotent_key):
-            return None, f"动作「{action}」已执行，请勿重复操作"
-
-        # 站位布设前置条件：检查航次计划是否已批准
-        if action == "确认站位":
-            cruise_rows = store.rows("cruise_plan")
-            if not any(r.get("status") == "已批准" for r in cruise_rows):
-                return None, "航次计划尚未批准，无法布设站位"
-
-        # 站位作业前置条件：检查是否有恶劣海况
-        if action == "开始作业":
-            weather_rows = store.rows("weather_obs")
-            severe_weather = any(r.get("status") == "恶劣海况" for r in weather_rows)
-            if severe_weather:
-                return None, "当前存在恶劣海况标记，无法开始站位作业"
-            # 检查布设人是否可用（受排班和潜水影响）
-            deployer = entry.get("布设人", "")
-            if deployer:
-                crew_rows = store.find_by("crew_schedule", "队员姓名", deployer)
-                for crew in crew_rows:
-                    if crew.get("unavailable") or crew.get("diving_aborted"):
-                        return None, f"布设人「{deployer}」当前不可用（受排班/潜水中止影响）"
-
-        # 保存操作前快照，支持回滚
-        tx_id = f"{self.MODULE}:{entry_id}:{action}:tx"
-        store.save_snapshot(tx_id, self.MODULE, entry_id)
-
-        old_status = entry.get("status")
-        entry["status"] = target
-        entry["pending"] = target in ("待布设", "已布设")
-        entry["abnormal"] = action in self.NEGATIVE_ACTIONS
-        entry["action_timestamp"] = str(Any)
-
-        store.mark_idempotent(idempotent_key)
-
-        return entry, f"{self.ENTITY}已{action}"
+            return None
+        summary = build_handover_summary(entry)
+        entry["handover"] = summary
+        return summary
 
     def get_operable_stations(self) -> list[dict[str, Any]]:
         """返回当前可作业的站位列表（排除恶劣海况和人员不足影响）。"""

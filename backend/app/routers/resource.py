@@ -11,6 +11,8 @@ from fastapi.responses import StreamingResponse
 
 from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
 from app.services import service_for
+from app.services.sampling_record import SamplingRecordService
+from app.services.station_deploy import StationDeployService
 from app.store import store
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
@@ -38,11 +40,33 @@ def module_snapshot(module: str) -> dict[str, Any]:
         severe = any(r.get("status") == "恶劣海况" for r in weather_rows)
         cross["cruise_plan_approved"] = approved
         cross["severe_weather"] = severe
+        # 采样受理结果交给站位布设：交接人员据此判断能否沿用该次采样凭据。
+        accepted_stations = sum(
+            1 for r in base.get("rows", []) if r.get("sampling_accepted")
+        )
+        skipped_with_sampling = sum(
+            1 for r in base.get("rows", [])
+            if r.get("status") == "已跳过" and r.get("skip_referenced_sampling")
+        )
+        cross["stations_with_sampling_receipt"] = accepted_stations
+        cross["skipped_with_referenced_sampling"] = skipped_with_sampling
+        cross["handover_conflicts"] = sum(
+            1 for r in base.get("rows", []) if r.get("handover_conflict")
+        )
     elif module == "sampling_record":
         registry_rows = store.rows("sample_registry")
         checked_in = sum(1 for r in registry_rows if r.get("status") == "已入库")
         cross["checked_in_samples"] = checked_in
         cross["total_registry_samples"] = len(registry_rows)
+        receipts = [
+            r.get("受理结果") or r.get("sampling_receipt")
+            for r in base.get("rows", [])
+        ]
+        cross["accepted_sampling_requests"] = sum(1 for r in receipts if r and r.get("valid"))
+        cross["rejected_sampling_requests"] = sum(
+            1 for r in receipts if r and not r.get("valid")
+        )
+        cross["requests_without_result"] = sum(1 for r in receipts if not r)
     elif module == "instrument_calib":
         equip_rows = store.rows("equipment_manifest")
         disabled = sum(1 for r in equip_rows if r.get("calib_failed"))
@@ -122,8 +146,10 @@ def cross_links() -> dict[str, Any]:
     links: list[dict[str, Any]] = []
     module_links = {
         "station_deploy": [{"target": "cruise_plan", "label": "航次计划批准状态", "field": "cruise_plan_approved", "desc": "站位布设需要在航次计划批准后进行"},
-                          {"target": "weather_obs", "label": "气象海况", "field": "severe_weather", "desc": "恶劣海况影响站位可作业性"}],
-        "sampling_record": [{"target": "sample_registry", "label": "样品登记入库", "field": "checked_in_samples", "desc": "采样入库后自动同步样品登记状态"}],
+                          {"target": "weather_obs", "label": "气象海况", "field": "severe_weather", "desc": "恶劣海况影响站位可作业性"},
+                          {"target": "sampling_record", "label": "采样受理结果", "field": "sampling_accepted", "desc": "站位跳过时引用已办采样，交接依据决定能否领取原水样"}],
+        "sampling_record": [{"target": "sample_registry", "label": "样品登记入库", "field": "checked_in_samples", "desc": "采样入库后自动同步样品登记状态"},
+                          {"target": "station_deploy", "label": "实际引用站位", "field": "sampling_receipt", "desc": "采样受理按采样单实际引用的站位核验，并回写受理结果"}],
         "hydro_measure": [{"target": "data_qc", "label": "质控流程", "field": "pending_qc_count", "desc": "上传水文剖面后自动触发质控"}],
         "bio_trawl": [{"target": "sample_registry", "label": "样品登记", "field": "synced_from", "desc": "分拣后自动登记生物样品"}],
         "sediment_sample": [{"target": "sample_registry", "label": "样品信息更新", "field": "save_method", "desc": "分割样品后更新登记信息"}],
@@ -138,6 +164,24 @@ def cross_links() -> dict[str, Any]:
     for source, target_list in module_links.items():
         links.append({"source": source, "links": target_list})
     return {"links": links}
+
+
+@router.get("/sampling_record/{entry_id}/receipt")
+def sampling_receipt(entry_id: int) -> dict[str, Any]:
+    """回查采样受理结果：领队重试时据此判断能否沿用该次采样。"""
+    view = SamplingRecordService().get_receipt(entry_id)
+    if view is None:
+        raise HTTPException(status_code=404, detail=f"采样单 {entry_id} 不存在或已归档")
+    return view
+
+
+@router.get("/station_deploy/{entry_id}/handover")
+def station_handover(entry_id: int) -> dict[str, Any]:
+    """交接依据：站位实际绑定的采样受理结果、待办与冲突提示。"""
+    summary = StationDeployService().get_handover(entry_id)
+    if summary is None:
+        raise HTTPException(status_code=404, detail=f"站位记录 {entry_id} 不存在或已归档")
+    return summary
 
 
 @router.get("/{module}", response_model=PageResult[dict])

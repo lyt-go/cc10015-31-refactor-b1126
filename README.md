@@ -69,6 +69,28 @@ npm run dev
 | 航迹记录 | `track_record` | 航迹点 | 记录时间、经纬度、航速 |
 | 成果汇编 | `results_compile` | 汇编报告 | 航次编号、成果类别、主要发现 |
 
+## 作业资格与采样交接
+
+站位作业资格与采样受理资格收拢在 `backend/app/services/work_eligibility.py`，
+站位布设和采样记录两个服务共用同一套判定：
+
+- 开工（`开始作业`）仍按现有海况和布设人可用性判断，不吃采样回执放行。
+- 站位处于 `已布设`/`已作业` 时，普通采样可直接受理，不要求先办开工。
+- 采样核验始终按采样单实际引用的站位记录（`站位记录ID` 优先，缺省按站位编号唯一匹配）；
+  同号但属于其他航次的未布设站位不能借用已受理的回执。
+- 采样受理结果（`SAMR-xxxx` 受单单号）写回采样单，并同步给实际引用的站位记录。
+- 站位 `跳过站位` 时引用已办采样：能在交接依据里看到 `decision` 与
+  `can_continue_original_work`，据此领取原水样或从待办重新安排。
+- 被正式跳过的站位不再受理新的采样；每个旧采样请求最多只有一份明确受理结果
+  （有效或未受理），重复提交仍按原幂等判定拒绝，不会产生第二张有效采样单。
+
+回查接口：
+
+- `GET /api/sampling_record/{id}/receipt`：采样受理结果与能否沿用。
+- `GET /api/station_deploy/{id}/handover`：站位交接依据、有效/未受理回执与待办。
+- `GET /api/snapshot/sampling_record`、`GET /api/snapshot/station_deploy`：
+  `cross_reference` 里的受理/交接计数。
+
 ## 约定
 
 - 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。
